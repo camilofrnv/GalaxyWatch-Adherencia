@@ -1,8 +1,14 @@
 package cl.duoc.galaxywatchadherencia.presentation
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
@@ -49,12 +55,16 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,78 +89,48 @@ import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
 import androidx.wear.tooling.preview.devices.WearDevices
+import cl.duoc.galaxywatchadherencia.alarm.MedicationAlarmScheduler
+import cl.duoc.galaxywatchadherencia.data.AppDatabase
+import cl.duoc.galaxywatchadherencia.data.Estado
+import cl.duoc.galaxywatchadherencia.data.RegistroToma
+import cl.duoc.galaxywatchadherencia.data.RegistroTomaRepository
+import cl.duoc.galaxywatchadherencia.haptics.HapticVibrationManager
 import cl.duoc.galaxywatchadherencia.presentation.theme.GalaxyWatchAdherenciaTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
 
 // ==============================================================================
-// 1. MODELO DE DOMINIO LOCAL (ALINEADO A T14) Y ESQUEMA DE EJEMPLO (T19)
+// 1. ESTADOS DE PANTALLA Y HELPERS DE PRESENTACIÓN (SOBRE data.RegistroToma - T21)
 // ==============================================================================
-enum class EstadoToma {
-    PENDIENTE,
-    TOMADA,
-    OMITIDA
-}
-
-data class RegistroToma(
-    val idRegistro: String,
-    val idPaciente: String = "PAC-001",
-    val idMedicamento: String,
-    val farmaco: String,
-    val dosis: String,
-    val cantidad: String = "1 comprimido",
-    val fechaProgramada: String,
-    val horaProgramada: String,
-    val horaDeclarada: String? = null,
-    val estado: EstadoToma = EstadoToma.PENDIENTE,
-    val motivoOmision: String? = null,
-    val motivoOtro: String? = null,
-    val fechaRegistro: String? = null
-)
-
-/**
- * T19: Esquema de 3 horarios de ejemplo precargado en memoria.
- * Punto de entrada para T18 (recordatorio/vibración) y T21 (persistencia local).
- */
-fun esquemaTomasEjemplo(fechaProgramada: String = "08/12/2026"): List<RegistroToma> = listOf(
-    RegistroToma(
-        idRegistro = "TOMA-001",
-        idMedicamento = "MED-01",
-        farmaco = "Losartán",
-        dosis = "50 mg",
-        cantidad = "1 comprimido",
-        fechaProgramada = fechaProgramada,
-        horaProgramada = "08:00"
-    ),
-    RegistroToma(
-        idRegistro = "TOMA-002",
-        idMedicamento = "MED-02",
-        farmaco = "Metformina",
-        dosis = "850 mg",
-        cantidad = "1 comprimido",
-        fechaProgramada = fechaProgramada,
-        horaProgramada = "14:00"
-    ),
-    RegistroToma(
-        idRegistro = "TOMA-003",
-        idMedicamento = "MED-03",
-        farmaco = "Paracetamol",
-        dosis = "500 mg",
-        cantidad = "1 comprimido",
-        fechaProgramada = fechaProgramada,
-        horaProgramada = "20:00"
-    )
-)
-
 enum class PantallaWear {
+    CONSENTIMIENTO,
     AVISO,
     SELECCION_MOTIVO,
     CONFIRMADA,
     OMITIDA,
     JORNADA_COMPLETADA
+}
+
+private fun formatearHoraDeclarada(isoDateTime: String?): String {
+    if (isoDateTime.isNullOrBlank()) return "--:--"
+    return try {
+        OffsetDateTime.parse(isoDateTime).format(DateTimeFormatter.ofPattern("HH:mm"))
+    } catch (_: Exception) {
+        isoDateTime.take(5)
+    }
+}
+
+private fun previewTomasEjemplo(): List<RegistroToma> {
+    val hoy = LocalDate.now().toString()
+    val ahora = OffsetDateTime.now().toString()
+    return listOf(
+        RegistroToma(1, 1, 1, "Losartán", "50 mg", hoy, "08:00", estado = Estado.PENDIENTE, fechaRegistro = ahora),
+        RegistroToma(2, 1, 2, "Metformina", "850 mg", hoy, "14:00", estado = Estado.PENDIENTE, fechaRegistro = ahora),
+        RegistroToma(3, 1, 3, "Paracetamol", "500 mg", hoy, "20:00", estado = Estado.PENDIENTE, fechaRegistro = ahora)
+    )
 }
 
 // ==============================================================================
@@ -176,58 +156,52 @@ class MainActivity : ComponentActivity() {
 }
 
 /**
- * Aplicación principal con orquestador de estado en memoria y navegación atómica de pantallas.
+ * Orquestador principal integrado:
+ * - HU7 / T23 (Ornella): Consentimiento informado en cada arranque (modo demo).
+ * - HU6 / T21 (Melany): Persistencia local con Room (AppDatabase + RegistroTomaRepository).
+ * - HU5 / T19 (Jonhatan): Esquema de 3 horarios precargado en Room + pantallas OLED responsivas.
+ * - HU5 / T18 (Nicolás): Alarmas exactas múltiples, vibración discreta y reprogramación 15 min.
  */
 @Composable
 fun VibrantWearApp() {
-    fun obtenerFechaActual(): String {
-        return try {
-            SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date())
-        } catch (_: Exception) {
-            "08/12/2026"
-        }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val repository = remember(context) {
+        RegistroTomaRepository(AppDatabase.obtener(context).registroTomaDao())
     }
+    val hoy = remember { LocalDate.now().toString() }
 
-    fun obtenerHoraActual(): String {
-        return try {
-            SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        } catch (_: Exception) {
-            "10:02"
-        }
-    }
+    val tomasDelDia by repository.tomasDelDia(hoy).collectAsState(initial = emptyList())
 
-    // TODO(T21): Reemplazar este estado en memoria por ViewModel / DataStore persistente.
-    var tomasDelDia by remember { mutableStateOf(esquemaTomasEjemplo(obtenerFechaActual())) }
+    var pantallaActual by remember { mutableStateOf(PantallaWear.CONSENTIMIENTO) }
     var indiceActual by remember { mutableIntStateOf(0) }
     var tomaEnFeedback by remember { mutableStateOf<RegistroToma?>(null) }
-    var pantallaActual by remember { mutableStateOf(PantallaWear.AVISO) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    // Precarga el esquema de 3 horarios de T19 en Room si aún no existen tomas hoy.
+    LaunchedEffect(repository, hoy) {
+        repository.asegurarEsquemaDemo(hoy)
+    }
 
     val tomaMostrada = tomasDelDia.getOrNull(indiceActual)
 
-    fun registrarResultadoToma(
-        tomaObjetivo: RegistroToma,
-        nuevoEstado: EstadoToma,
-        motivo: String? = null
-    ) {
-        // Regla T14: Una toma ya registrada no puede volver a registrarse.
-        if (tomaObjetivo.estado != EstadoToma.PENDIENTE) return
-
-        val hora = obtenerHoraActual()
-        val fechaReg = "${obtenerFechaActual()} $hora"
-        val tomaActualizada = tomaObjetivo.copy(
-            estado = nuevoEstado,
-            horaDeclarada = hora,
-            motivoOmision = if (nuevoEstado == EstadoToma.TOMADA) null else motivo,
-            fechaRegistro = fechaReg
-        )
-        tomasDelDia = tomasDelDia.map { item ->
-            if (item.idRegistro == tomaObjetivo.idRegistro) tomaActualizada else item
+    fun solicitarPermisoNotificacionesSiAplica() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
-        tomaEnFeedback = tomaActualizada
     }
 
     fun avanzarASiguienteToma() {
-        val siguienteIndice = tomasDelDia.indexOfFirst { it.estado == EstadoToma.PENDIENTE }
+        val siguienteIndice = tomasDelDia.indexOfFirst { it.estado == Estado.PENDIENTE }
         if (siguienteIndice >= 0) {
             indiceActual = siguienteIndice
             pantallaActual = PantallaWear.AVISO
@@ -237,10 +211,12 @@ fun VibrantWearApp() {
     }
 
     fun reiniciarDemo() {
-        tomasDelDia = esquemaTomasEjemplo(obtenerFechaActual())
-        indiceActual = 0
-        tomaEnFeedback = null
-        pantallaActual = PantallaWear.AVISO
+        scope.launch {
+            repository.reiniciarEsquemaDemo(hoy)
+            indiceActual = 0
+            tomaEnFeedback = null
+            pantallaActual = PantallaWear.AVISO
+        }
     }
 
     AppScaffold(
@@ -265,7 +241,7 @@ fun VibrantWearApp() {
                             (fadeIn(animationSpec = tween(250)) + scaleIn(initialScale = 0.92f))
                                 .togetherWith(fadeOut(animationSpec = tween(150)))
                         }
-                        PantallaWear.AVISO -> {
+                        PantallaWear.AVISO, PantallaWear.CONSENTIMIENTO -> {
                             (fadeIn(animationSpec = tween(250))).togetherWith(fadeOut(animationSpec = tween(150)))
                         }
                     }
@@ -274,6 +250,21 @@ fun VibrantWearApp() {
                 modifier = Modifier.fillMaxSize()
             ) { pantalla ->
                 when (pantalla) {
+                    PantallaWear.CONSENTIMIENTO -> {
+                        ConsentimientoScreen(
+                            onAceptar = {
+                                solicitarPermisoNotificacionesSiAplica()
+                                MedicationAlarmScheduler.scheduleSchemeAlarms(context, tomasDelDia)
+                                val primerPendiente = tomasDelDia.indexOfFirst { it.estado == Estado.PENDIENTE }
+                                if (primerPendiente >= 0) {
+                                    indiceActual = primerPendiente
+                                    pantallaActual = PantallaWear.AVISO
+                                } else {
+                                    pantallaActual = PantallaWear.JORNADA_COMPLETADA
+                                }
+                            }
+                        )
+                    }
                     PantallaWear.AVISO -> {
                         if (tomaMostrada != null) {
                             Vista1AvisoDiscreto(
@@ -281,9 +272,18 @@ fun VibrantWearApp() {
                                 numeroToma = indiceActual + 1,
                                 totalTomas = tomasDelDia.size,
                                 onConfirmar = {
-                                    // TODO(T21): Persistir confirmación en DataStore.
-                                    registrarResultadoToma(tomaMostrada, EstadoToma.TOMADA)
-                                    pantallaActual = PantallaWear.CONFIRMADA
+                                    scope.launch {
+                                        val resultado = repository.confirmar(tomaMostrada.idRegistro)
+                                        if (resultado.isSuccess) {
+                                            MedicationAlarmScheduler.cancelAlarm(context, tomaMostrada.idRegistro.toInt())
+                                            tomaEnFeedback = tomaMostrada.copy(
+                                                estado = Estado.TOMADA,
+                                                horaDeclarada = OffsetDateTime.now().toString(),
+                                                motivoOmision = null
+                                            )
+                                            pantallaActual = PantallaWear.CONFIRMADA
+                                        }
+                                    }
                                 },
                                 onAhoraNo = {
                                     pantallaActual = PantallaWear.SELECCION_MOTIVO
@@ -299,11 +299,36 @@ fun VibrantWearApp() {
                     PantallaWear.SELECCION_MOTIVO -> {
                         Vista2MotivoOmision(
                             onSeleccionarMotivo = { motivoSeleccionado ->
-                                // TODO(T21): Persistir omisión + motivo en DataStore.
-                                tomaMostrada?.let {
-                                    registrarResultadoToma(it, EstadoToma.OMITIDA, motivoSeleccionado)
+                                val target = tomaMostrada ?: return@Vista2MotivoOmision
+                                scope.launch {
+                                    val resultado = repository.omitir(
+                                        idRegistro = target.idRegistro,
+                                        motivo = motivoSeleccionado
+                                    )
+                                    if (resultado.isSuccess) {
+                                        when (motivoSeleccionado) {
+                                            "Ocupado / Olvido" -> {
+                                                MedicationAlarmScheduler.scheduleSnooze15Minutes(
+                                                    context = context,
+                                                    idRegistro = target.idRegistro,
+                                                    timeLabel = target.horaProgramada
+                                                )
+                                            }
+                                            "Efectos secundarios" -> {
+                                                MedicationAlarmScheduler.cancelAlarm(
+                                                    context = context,
+                                                    requestCode = target.idRegistro.toInt()
+                                                )
+                                            }
+                                        }
+                                        tomaEnFeedback = target.copy(
+                                            estado = Estado.OMITIDA,
+                                            motivoOmision = motivoSeleccionado,
+                                            horaDeclarada = OffsetDateTime.now().toString()
+                                        )
+                                        pantallaActual = PantallaWear.OMITIDA
+                                    }
                                 }
-                                pantallaActual = PantallaWear.OMITIDA
                             },
                             onVolver = {
                                 pantallaActual = PantallaWear.AVISO
@@ -311,14 +336,16 @@ fun VibrantWearApp() {
                         )
                     }
                     PantallaWear.CONFIRMADA -> {
+                        val fallback = tomasDelDia.firstOrNull() ?: previewTomasEjemplo().first()
                         VistaConfirmadaFeedback(
-                            toma = tomaEnFeedback ?: tomasDelDia.first(),
+                            toma = tomaEnFeedback ?: fallback,
                             onAutoDismiss = { avanzarASiguienteToma() }
                         )
                     }
                     PantallaWear.OMITIDA -> {
+                        val fallback = tomasDelDia.firstOrNull() ?: previewTomasEjemplo().first()
                         VistaOmitidaFeedback(
-                            toma = tomaEnFeedback ?: tomasDelDia.first(),
+                            toma = tomaEnFeedback ?: fallback,
                             onAutoDismiss = { avanzarASiguienteToma() }
                         )
                     }
@@ -346,6 +373,15 @@ private fun Vista1AvisoDiscreto(
     onAhoraNo: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val isPreview = LocalInspectionMode.current
+
+    // T18 + T19: Dispara la vibración háptica discreta de 2 pulsos cada vez que aparece una toma.
+    LaunchedEffect(toma.idRegistro) {
+        if (!isPreview) {
+            HapticVibrationManager.triggerDiscreteVibration(context)
+        }
+    }
 
     val infiniteTransition = rememberInfiniteTransition(label = "pulseTransition")
     val pulseAlpha by infiniteTransition.animateFloat(
@@ -443,7 +479,7 @@ private fun Vista1AvisoDiscreto(
                     horizontalArrangement = Arrangement.Center
                 ) {
                     Text(
-                        text = toma.farmaco,
+                        text = toma.nombreFarmaco,
                         color = TextWhite,
                         fontSize = farmacoFontSize,
                         fontWeight = FontWeight.Bold,
@@ -462,7 +498,7 @@ private fun Vista1AvisoDiscreto(
 
                 // Cantidad de comprimidos a tomar
                 Text(
-                    text = "Tomar ${toma.cantidad}",
+                    text = "Tomar 1 comprimido",
                     color = TextWhite,
                     fontSize = cantidadFontSize,
                     fontWeight = FontWeight.SemiBold,
@@ -913,9 +949,9 @@ private fun VistaConfirmadaFeedback(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            val horaReporte = toma.horaDeclarada ?: "10:02"
+            val horaReporte = formatearHoraDeclarada(toma.horaDeclarada)
             Text(
-                text = "${toma.farmaco} ${toma.dosis} • $horaReporte",
+                text = "${toma.nombreFarmaco} ${toma.dosis} • $horaReporte",
                 color = TextSlate,
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.Normal,
@@ -1056,8 +1092,8 @@ private fun VistaJornadaCompletada(
     onReiniciar: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
-    val tomadasCount = tomas.count { it.estado == EstadoToma.TOMADA }
-    val omitidasCount = tomas.count { it.estado == EstadoToma.OMITIDA }
+    val tomadasCount = tomas.count { it.estado == Estado.TOMADA }
+    val omitidasCount = tomas.count { it.estado == Estado.OMITIDA }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -1065,16 +1101,16 @@ private fun VistaJornadaCompletada(
             .background(CosmicBlack)
     ) {
         val isSmall = maxHeight < 210.dp
-        val iconBoxSize = if (isSmall) 44.dp else 54.dp
-        val titleSize = if (isSmall) 16.sp else 18.sp
-        val subtitleSize = if (isSmall) 12.sp else 13.sp
+        val iconBoxSize = if (isSmall) 42.dp else 52.dp
+        val titleSize = if (isSmall) 15.5.sp else 17.5.sp
+        val subtitleSize = if (isSmall) 11.5.sp else 13.sp
         val btnHeight = if (isSmall) 36.dp else 42.dp
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(
-                    top = if (isSmall) 22.dp else 26.dp,
+                    top = if (isSmall) 20.dp else 26.dp,
                     bottom = if (isSmall) 16.dp else 20.dp,
                     start = 16.dp,
                     end = 16.dp
@@ -1097,7 +1133,7 @@ private fun VistaJornadaCompletada(
                         imageVector = Icons.Rounded.Check,
                         contentDescription = "Esquema completado",
                         tint = Color(0xFF00F5A0),
-                        modifier = Modifier.size(if (isSmall) 24.dp else 28.dp)
+                        modifier = Modifier.size(if (isSmall) 22.dp else 28.dp)
                     )
                 }
 
@@ -1123,7 +1159,7 @@ private fun VistaJornadaCompletada(
 
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(0.72f)
+                    .fillMaxWidth(0.76f)
                     .height(btnHeight)
                     .clip(CircleShape)
                     .background(GlassSurface)
@@ -1137,7 +1173,7 @@ private fun VistaJornadaCompletada(
                 Text(
                     text = "Reiniciar demo",
                     color = ElectricCyan,
-                    fontSize = if (isSmall) 12.5.sp else 13.5.sp,
+                    fontSize = if (isSmall) 12.sp else 13.5.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
